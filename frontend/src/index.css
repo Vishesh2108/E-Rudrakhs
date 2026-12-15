@@ -1,1 +1,24 @@
 @import "tailwindcss";
+
+@media print {
+  body.printing-receipt * {
+    visibility: hidden;
+  }
+
+  body.printing-receipt .receipt-print-area,
+  body.printing-receipt .receipt-print-area * {
+    visibility: visible;
+  }
+
+  body.printing-receipt .receipt-print-area {
+    position: fixed;
+    inset: 0;
+    margin: 0 auto;
+    padding: 0;
+    width: 100%;
+    max-width: none;
+    background: #ffffff;
+    box-shadow: none !important;
+    border: none !important;
+  }
+}

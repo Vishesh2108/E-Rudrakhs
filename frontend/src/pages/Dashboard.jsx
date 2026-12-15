@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import api from '../api';
 import { useLang } from '../context/LanguageContext';
+import QuickCollectModal from '../components/QuickCollectModal';
 import {
   TrendingUp,
   AlertCircle,
@@ -15,7 +16,12 @@ import {
   Calendar
 } from 'lucide-react';
 
-export default function Dashboard({ setActiveTab }) {
+const getLocalDate = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+export default function Dashboard({ setActiveTab, societyName = 'Rudraksh Society' }) {
   const { t } = useLang();
   const [stats, setStats] = useState({
     total_collection_this_month: 0,
@@ -27,20 +33,48 @@ export default function Dashboard({ setActiveTab }) {
   });
 
   const [monthlyAnalytics, setMonthlyAnalytics] = useState([]);
+  const [payments, setPayments] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [quickCollectOpen, setQuickCollectOpen] = useState(false);
 
-  useEffect(() => {
+  const loadDashboardData = () => {
     Promise.all([
       api.get('/api/dashboard'),
-      api.get('/api/analytics/monthly')
+      api.get('/api/analytics/monthly'),
+      api.get('/api/payments'),
     ])
-      .then(([dashRes, analyticsRes]) => {
+      .then(([dashRes, analyticsRes, paymentsRes]) => {
         setStats(dashRes.data);
         setMonthlyAnalytics(analyticsRes.data || []);
+        setPayments(paymentsRes.data || []);
       })
       .catch(console.error)
       .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    loadDashboardData();
   }, []);
+
+  const todayStr = getLocalDate();
+  const todayTally = useMemo(() => {
+    const validToday = payments.filter(
+      (p) => String(p.payment_date || '').slice(0, 10) === todayStr && !p.is_void && p.cheque_status !== 'BOUNCED',
+    );
+    return validToday.reduce(
+      (acc, p) => {
+        const amt = Number(p.amount_received || 0);
+        const mode = String(p.payment_mode || 'CASH').toUpperCase();
+        if (mode === 'UPI') acc.upi += amt;
+        else if (mode === 'CHEQUE') acc.cheque += amt;
+        else acc.cash += amt;
+        acc.total += amt;
+        acc.count += 1;
+        return acc;
+      },
+      { cash: 0, upi: 0, cheque: 0, total: 0, count: 0 },
+    );
+  }, [payments, todayStr]);
 
   const handleShareSummary = () => {
     const todayStr = new Date().toLocaleDateString('en-IN', {
@@ -59,7 +93,7 @@ export default function Dashboard({ setActiveTab }) {
 🚨 *${t('Defaulters Count')}:* ${stats.defaulters_count || 0} ${t('Flats')}
 📉 *${t('Total Expenses')}:* ₹${(stats.total_expenses || 0).toLocaleString('en-IN')}
 
-_${t('Shared with Committee (Chairman, Secretary & Treasurer')}_`;
+_${t('Shared with Committee (Chairman, Secretary & Treasurer)')}_`;
 
     const url = `https://wa.me/?text=${encodeURIComponent(text)}`;
     window.open(url, '_blank');
@@ -136,7 +170,7 @@ _${t('Shared with Committee (Chairman, Secretary & Treasurer')}_`;
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <button
-            onClick={() => setActiveTab('billing')}
+            onClick={() => setQuickCollectOpen(true)}
             className="flex min-h-[44px] max-w-full flex-wrap items-center justify-center gap-2 rounded-xl bg-[#02AFF8] px-4 py-2.5 text-center text-sm font-semibold text-white shadow-sm transition-all hover:bg-sky-600"
           >
             <PlusCircle className="h-4 w-4 shrink-0" />
@@ -158,6 +192,34 @@ _${t('Shared with Committee (Chairman, Secretary & Treasurer')}_`;
           </button>
         </div>
       </div>
+
+      {/* Today's Cash Tally */}
+      <section className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4 shadow-sm sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <span className="rounded-xl bg-emerald-600 p-2 text-white"><Wallet className="h-4 w-4" /></span>
+            <div>
+              <h3 className="text-sm font-extrabold text-emerald-950">{t('Today’s Collection Summary')}</h3>
+              <p className="text-xs text-emerald-800">{todayTally.count} {t('Receipts')} · {todayStr}</p>
+            </div>
+          </div>
+          <p className="text-xl font-black text-emerald-900">₹{todayTally.total.toLocaleString('en-IN')}</p>
+        </div>
+        <div className="mt-3 grid grid-cols-3 gap-3">
+          <div className="rounded-xl border border-emerald-100 bg-white px-3 py-2.5">
+            <p className="text-[11px] font-bold uppercase text-slate-500">{t('Cash')}</p>
+            <p className="mt-0.5 text-base font-extrabold text-emerald-800">₹{todayTally.cash.toLocaleString('en-IN')}</p>
+          </div>
+          <div className="rounded-xl border border-sky-100 bg-white px-3 py-2.5">
+            <p className="text-[11px] font-bold uppercase text-slate-500">{t('UPI')}</p>
+            <p className="mt-0.5 text-base font-extrabold text-sky-800">₹{todayTally.upi.toLocaleString('en-IN')}</p>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-white px-3 py-2.5">
+            <p className="text-[11px] font-bold uppercase text-slate-500">{t('Cheque')}</p>
+            <p className="mt-0.5 text-base font-extrabold text-slate-800">₹{todayTally.cheque.toLocaleString('en-IN')}</p>
+          </div>
+        </div>
+      </section>
 
       {/* 6 KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -322,6 +384,13 @@ _${t('Shared with Committee (Chairman, Secretary & Treasurer')}_`;
           </div>
         </div>
       </div>
+
+      <QuickCollectModal
+        isOpen={quickCollectOpen}
+        onClose={() => setQuickCollectOpen(false)}
+        onPaymentSuccess={loadDashboardData}
+        societyName={societyName}
+      />
     </div>
   );
 }

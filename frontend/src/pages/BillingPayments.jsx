@@ -1,10 +1,15 @@
 import { useEffect, useState } from 'react';
-import api from '../api';
+import api, { downloadAuthFile } from '../api';
 import { useLang } from '../context/LanguageContext';
+import QuickCollectModal from '../components/QuickCollectModal';
+import ReceiptViewerModal from '../components/ReceiptViewerModal';
+import PaymentStatusBadge from '../components/PaymentStatusBadge';
 import {
   AlertTriangle,
   CheckCircle,
+  Clock,
   Download,
+  Eye,
   FileCheck,
   FileDown,
   LoaderCircle,
@@ -15,14 +20,28 @@ import {
   XCircle,
 } from 'lucide-react';
 
-const BACKEND_URL = 'http://127.0.0.1:8000';
 const formatCurrency = (amount) => `₹${Number(amount || 0).toLocaleString('en-IN')}`;
 
-const getReceiptUrl = (receipt) => {
+const getReceiptApiPath = (receipt) => {
   const url = receipt?.receipt_url || receipt?.pdf_url;
-  if (url?.startsWith('http')) return url;
-  if (url) return `${BACKEND_URL}${url.startsWith('/') ? '' : '/'}${url}`;
-  return `${BACKEND_URL}/storage/receipts/${String(receipt?.receipt_number || '').replace(/[\\/]/g, '_')}.pdf`;
+  if (url) return url;
+  if (receipt?.id) return `/api/payments/${receipt.id}/receipt-pdf`;
+  return '';
+};
+
+const normalizeIndianPhone = (raw) => {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length === 11 && digits.startsWith('0')) return `91${digits.slice(1)}`;
+  if (digits.length === 10) return `91${digits}`;
+  return digits;
+};
+
+const formatReminderDate = (isoValue) => {
+  if (!isoValue) return '';
+  const dt = new Date(isoValue);
+  if (Number.isNaN(dt.getTime())) return '';
+  return dt.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
 };
 
 const getReceiptFilename = (receipt) => `${String(receipt?.receipt_number || 'receipt').replace(/[\\/]/g, '_')}.pdf`;
@@ -54,15 +73,27 @@ const buildReceiptMessage = (receipt, societyName, remainingDue) => [
   `Remaining Due: ${formatReceiptAmount(getReceiptRemainingDue(receipt, remainingDue))}`,
 ].join('\n');
 
-export default function BillingPayments({ onCollectPayment, societyName = 'Rudraksh Society' }) {
+export default function BillingPayments({ societyName = 'Rudraksh Society' }) {
   const { t } = useLang();
+  const role = localStorage.getItem('role') || 'SUPER_ADMIN';
+  const isSuperAdmin = role === 'SUPER_ADMIN';
   const [activeTab, setActiveTab] = useState('defaulters');
   const [defaulters, setDefaulters] = useState([]);
   const [payments, setPayments] = useState([]);
   const [flats, setFlats] = useState([]);
+  const [societyUpiId, setSocietyUpiId] = useState('');
+  const [societySettings, setSocietySettings] = useState({ society_name: societyName });
+  const [viewingReceipt, setViewingReceipt] = useState(null);
+  const [quickCollectOpen, setQuickCollectOpen] = useState(false);
   const [loadingDefaulters, setLoadingDefaulters] = useState(false);
   const [loadingPayments, setLoadingPayments] = useState(false);
   const [loadingBills, setLoadingBills] = useState(false);
+  const [selectedBillMonth, setSelectedBillMonth] = useState(() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  });
+  const [billStatus, setBillStatus] = useState(null);
+  const [billResultMsg, setBillResultMsg] = useState('');
   const [loadingDefaultersPdf, setLoadingDefaultersPdf] = useState(false);
   const [defaultersError, setDefaultersError] = useState('');
   const [paymentsError, setPaymentsError] = useState('');
@@ -99,19 +130,50 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
     if (activeTab === 'register') loadPayments();
   }, [activeTab]);
 
-  useEffect(() => {
+  const loadFlats = () => {
     api.get('/api/flats')
       .then((res) => setFlats(res.data))
       .catch((err) => console.error('Unable to load resident contact details', err));
+  };
+
+  const loadBillStatus = async (monthStr = selectedBillMonth) => {
+    try {
+      const res = await api.get(`/api/bills/status?bill_month=${encodeURIComponent(monthStr)}`);
+      setBillStatus(res.data || null);
+    } catch {
+      setBillStatus(null);
+    }
+  };
+
+  useEffect(() => {
+    loadFlats();
+    api.get('/api/settings')
+      .then((res) => {
+        if (res.data) {
+          setSocietySettings(res.data);
+          setSocietyUpiId(res.data.society_upi_id || '');
+        }
+      })
+      .catch(() => {});
   }, []);
 
+  useEffect(() => {
+    loadBillStatus(selectedBillMonth);
+  }, [selectedBillMonth]);
+
   const handleGenerateBills = async () => {
-    if (!window.confirm(t('Generate monthly maintenance bills for all flats?'))) return;
+    const label = billStatus?.month_label || selectedBillMonth;
+    if (!window.confirm(t('Generate monthly maintenance bills for {month}?', { month: label }))) return;
     setLoadingBills(true);
+    setBillResultMsg('');
     try {
-      const res = await api.post('/api/bills/generate');
-      alert(res.data.message || t('Monthly bills generated successfully.'));
+      const res = await api.post(`/api/bills/generate?bill_month=${encodeURIComponent(selectedBillMonth)}`);
+      const msg = res.data?.message || t('Monthly bills generated successfully.');
+      setBillResultMsg(msg);
+      await loadBillStatus(selectedBillMonth);
+      loadFlats();
       if (activeTab === 'defaulters') loadDefaulters();
+      if (activeTab === 'register') loadPayments();
     } catch (err) {
       alert(err.response?.data?.detail || t('Could not generate monthly bills.'));
     } finally {
@@ -121,21 +183,39 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
 
   const handleDownloadDefaultersPdf = async () => {
     setLoadingDefaultersPdf(true);
-    let downloadUrl;
     try {
-      const res = await api.get(`${BACKEND_URL}/api/reports/defaulters-pdf`, { responseType: 'blob' });
-      downloadUrl = window.URL.createObjectURL(res.data);
-      const link = document.createElement('a');
-      link.href = downloadUrl;
-      link.download = 'defaulters-notice.pdf';
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
+      await downloadAuthFile('/api/reports/defaulters-pdf', 'defaulters-notice.pdf');
     } catch (err) {
       alert(err.response?.data?.detail || t('Unable to download the defaulters notice PDF.'));
     } finally {
-      if (downloadUrl) window.setTimeout(() => window.URL.revokeObjectURL(downloadUrl), 1000);
       setLoadingDefaultersPdf(false);
+    }
+  };
+
+  const handleSendDefaulterReminder = async (defaulter) => {
+    if (!defaulter.whatsapp_reminder_url) return;
+    window.open(defaulter.whatsapp_reminder_url, '_blank', 'noopener,noreferrer');
+    try {
+      const res = await api.post(`/api/flats/${defaulter.flat_id}/mark-reminded`);
+      const remindedAt = res.data?.last_reminded_at || new Date().toISOString();
+      setDefaulters((current) =>
+        current.map((item) => (item.flat_id === defaulter.flat_id ? { ...item, last_reminded_at: remindedAt } : item)),
+      );
+    } catch {
+      // non-blocking
+    }
+  };
+
+  const handleDownloadReceipt = async (payment) => {
+    const receiptPath = getReceiptApiPath(payment);
+    if (!receiptPath) {
+      alert(t('Unable to download receipt PDF.'));
+      return;
+    }
+    try {
+      await downloadAuthFile(receiptPath, getReceiptFilename(payment));
+    } catch (err) {
+      alert(err.response?.data?.detail || t('Unable to download receipt PDF.'));
     }
   };
 
@@ -165,7 +245,7 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
     const contacts = [flat?.owner, flat?.tenant].filter(Boolean);
     const recipient = contacts.find((contact) => contact.receive_whatsapp_bills && (contact.whatsapp || contact.whatsapp_number))
       || contacts.find((contact) => contact.whatsapp || contact.whatsapp_number);
-    const phone = String(recipient?.whatsapp || recipient?.whatsapp_number || '').replace(/\D/g, '');
+    const phone = normalizeIndianPhone(recipient?.whatsapp || recipient?.whatsapp_number);
     if (!phone) {
       alert(t('No phone number'));
       return;
@@ -182,16 +262,9 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
     let downloadFailed = false;
 
     try {
-      const response = await fetch(getReceiptUrl(receipt));
-      if (!response.ok) throw new Error(`Receipt download failed with status ${response.status}`);
-      const downloadUrl = URL.createObjectURL(await response.blob());
-      const link = document.createElement('a');
-      link.href = downloadUrl;
-      link.download = getReceiptFilename(receipt);
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+      const receiptPath = getReceiptApiPath(receipt);
+      if (!receiptPath) throw new Error('Receipt path missing');
+      await downloadAuthFile(receiptPath, getReceiptFilename(receipt));
     } catch (error) {
       downloadFailed = true;
       console.error('Unable to download receipt before WhatsApp sharing', error);
@@ -232,7 +305,7 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
           </button>
           <button
             type="button"
-            onClick={onCollectPayment}
+            onClick={() => setQuickCollectOpen(true)}
             className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-sky-700 px-4 text-sm font-bold text-white shadow-sm transition hover:bg-sky-800"
           >
             <PlusCircle className="h-5 w-5" />
@@ -241,22 +314,64 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
         </div>
       </header>
 
-      <section className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-sky-200 bg-sky-50 px-4 py-3">
-        <div className="flex items-center gap-3">
-          <span className="rounded-xl bg-sky-700 p-2 text-white"><FileCheck className="h-5 w-5" /></span>
-          <div>
-            <h2 className="text-sm font-extrabold text-slate-900">{t('Monthly Bill Generation')}</h2>
-            <p className="text-sm text-slate-600">{t('Create this month’s maintenance bills for all flats.')}</p>
+      <section className="space-y-3 rounded-2xl border border-sky-200 bg-sky-50 px-4 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <span className="mt-0.5 rounded-xl bg-sky-700 p-2 text-white"><FileCheck className="h-5 w-5" /></span>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-extrabold text-slate-900">{t('Monthly Bill Generation')}</h2>
+                {billStatus && (
+                  <span className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${
+                    billStatus.unbilled_flats === 0
+                      ? 'bg-emerald-100 text-emerald-900'
+                      : 'bg-amber-100 text-amber-900'
+                  }`}>
+                    {billStatus.unbilled_flats === 0
+                      ? t('{billed}/{total} flats billed ({month})', {
+                        billed: billStatus.billed_flats,
+                        total: billStatus.total_flats,
+                        month: billStatus.month_label,
+                      })
+                      : t('{unbilled} pending of {total} flats ({month})', {
+                        unbilled: billStatus.unbilled_flats,
+                        total: billStatus.total_flats,
+                        month: billStatus.month_label,
+                      })}
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-xs text-slate-600 sm:text-sm">
+                {t('Creates monthly charges for unbilled flats, auto-adjusts Advance Credit, and updates overdue Late Fees.')}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="month"
+              aria-label={t('Select Billing Month')}
+              value={selectedBillMonth}
+              onChange={(e) => {
+                setSelectedBillMonth(e.target.value);
+                setBillResultMsg('');
+              }}
+              className="min-h-10 rounded-xl border border-sky-300 bg-white px-3 text-sm font-bold text-slate-800 outline-none focus:border-sky-600"
+            />
+            <button
+              type="button"
+              onClick={handleGenerateBills}
+              disabled={loadingBills}
+              className="inline-flex min-h-10 items-center justify-center rounded-xl bg-slate-800 px-4 text-sm font-bold text-white transition hover:bg-slate-700 disabled:cursor-wait disabled:opacity-60"
+            >
+              {loadingBills ? t('Generating…') : t('Generate Monthly Bills')}
+            </button>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={handleGenerateBills}
-          disabled={loadingBills}
-          className="inline-flex min-h-10 items-center justify-center rounded-xl bg-slate-800 px-4 text-sm font-bold text-white transition hover:bg-slate-700 disabled:cursor-wait disabled:opacity-60"
-        >
-          {loadingBills ? t('Generating…') : t('Generate Monthly Bills')}
-        </button>
+        {billResultMsg && (
+          <p role="status" className="rounded-xl border border-sky-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 sm:text-sm">
+            {billResultMsg}
+          </p>
+        )}
       </section>
 
       <nav aria-label={t('Billing sections')} className="flex flex-wrap gap-2 rounded-2xl border border-slate-200 bg-white p-2 shadow-sm">
@@ -292,6 +407,12 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
             <div>
               <h2 className="text-lg font-extrabold text-slate-900">{t('Pending Dues & Defaulters')}</h2>
               <p className="text-sm text-slate-600">{t('Send a payment reminder directly to a resident on WhatsApp.')}</p>
+              {societyUpiId && (
+                <p className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs font-bold text-sky-900">
+                  <span>{t('Pay via Society UPI ID:')}</span>
+                  <span className="font-mono">{societyUpiId}</span>
+                </p>
+              )}
             </div>
             <button type="button" onClick={loadDefaulters} className="min-h-10 rounded-xl bg-slate-100 px-4 text-sm font-bold text-slate-700 hover:bg-slate-200">
               {t('Refresh List')}
@@ -317,11 +438,14 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
                     <th className="p-4">{t('WhatsApp Number')}</th>
                     <th className="p-4">{t('Overdue Months')}</th>
                     <th className="p-4">{t('Total Due')}</th>
+                    <th className="p-4">{t('Last Reminded')}</th>
                     <th className="p-4 text-right">{t('Reminder')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {defaulters.map((defaulter) => (
+                  {defaulters.map((defaulter) => {
+                    const remindedLabel = formatReminderDate(defaulter.last_reminded_at);
+                    return (
                     <tr key={defaulter.flat_id} className="hover:bg-slate-50">
                       <td className="p-4 font-bold text-slate-900">{t('Flat')} {defaulter.flat_number}</td>
                       <td className="p-4 text-slate-700">{defaulter.resident_name}</td>
@@ -332,11 +456,20 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
                         </span>
                       </td>
                       <td className="p-4 font-extrabold text-rose-700">{formatCurrency(defaulter.total_due)}</td>
+                      <td className="p-4">
+                        {remindedLabel ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2.5 py-1 text-xs font-bold text-sky-800">
+                            <Clock className="h-3 w-3" /> {remindedLabel}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-slate-400">{t('Not reminded yet')}</span>
+                        )}
+                      </td>
                       <td className="p-4 text-right">
                         {defaulter.whatsapp_reminder_url ? (
                           <button
                             type="button"
-                            onClick={() => window.open(defaulter.whatsapp_reminder_url, '_blank', 'noopener,noreferrer')}
+                            onClick={() => handleSendDefaulterReminder(defaulter)}
                             className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-emerald-700 px-3 text-sm font-bold text-white hover:bg-emerald-800"
                           >
                             <Send className="h-4 w-4" /> {t('Send WhatsApp Reminder')}
@@ -344,12 +477,15 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
                         ) : <span className="text-sm text-slate-500">{t('No phone number')}</span>}
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
                 </table>
               </div>
               <div className="space-y-3 p-3 md:hidden">
-                {defaulters.map((defaulter) => (
+                {defaulters.map((defaulter) => {
+                  const remindedLabel = formatReminderDate(defaulter.last_reminded_at);
+                  return (
                 <article key={defaulter.flat_id} className="rounded-xl border border-slate-200 bg-white p-4">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
@@ -363,18 +499,23 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
                   <dl className="mt-3 grid grid-cols-2 gap-3 text-sm">
                     <div><dt className="text-xs font-semibold text-slate-500">{t('WhatsApp Number')}</dt><dd className="mt-0.5 break-all text-slate-700">{defaulter.whatsapp_number || t('No number recorded')}</dd></div>
                     <div><dt className="text-xs font-semibold text-slate-500">{t('Total Due')}</dt><dd className="mt-0.5 font-extrabold text-rose-700">{formatCurrency(defaulter.total_due)}</dd></div>
+                    <div className="col-span-2">
+                      <dt className="text-xs font-semibold text-slate-500">{t('Last Reminded')}</dt>
+                      <dd className="mt-0.5 text-xs font-bold text-sky-800">{remindedLabel || t('Not reminded yet')}</dd>
+                    </div>
                   </dl>
                   {defaulter.whatsapp_reminder_url ? (
                     <button
                       type="button"
-                      onClick={() => window.open(defaulter.whatsapp_reminder_url, '_blank', 'noopener,noreferrer')}
+                      onClick={() => handleSendDefaulterReminder(defaulter)}
                       className="mt-4 inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-emerald-700 px-3 text-sm font-bold text-white hover:bg-emerald-800"
                     >
                       <Send className="h-4 w-4" /> {t('Send WhatsApp Reminder')}
                     </button>
                   ) : <p className="mt-3 text-sm text-slate-500">{t('No phone number')}</p>}
                 </article>
-                ))}
+                  );
+                })}
               </div>
             </>
           )}
@@ -416,7 +557,7 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
                     <th className="p-4">{t('Flat & Resident')}</th>
                     <th className="p-4">{t('Date / Mode')}</th>
                     <th className="p-4">{t('Amount')}</th>
-                    <th className="p-4">{t('Cheque Status')}</th>
+                    <th className="p-4">{t('Payment Status')}</th>
                     <th className="p-4 text-right">{t('Actions')}</th>
                   </tr>
                 </thead>
@@ -436,29 +577,23 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
                         <span className="text-xs text-slate-500">{t(payment.payment_mode)}</span>
                       </td>
                       <td className="p-4 font-extrabold text-emerald-700">{formatCurrency(payment.amount_received)}</td>
-                      <td className="p-4">
-                        <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold ${
-                          payment.cheque_status === 'CLEARED'
-                            ? 'bg-emerald-50 text-emerald-800'
-                            : payment.cheque_status === 'BOUNCED'
-                            ? 'bg-rose-50 text-rose-800'
-                            : 'bg-amber-50 text-amber-800'
-                        }`}>
-                          {payment.cheque_status === 'CLEARED' ? <CheckCircle className="h-3.5 w-3.5" /> : payment.cheque_status === 'BOUNCED' ? <XCircle className="h-3.5 w-3.5" /> : null}
-                          {t(payment.cheque_status || 'CLEARED')}
-                        </span>
-                      </td>
+                      <td className="p-4"><PaymentStatusBadge payment={payment} /></td>
                       <td className="p-4">
                         <div className="flex flex-wrap justify-end gap-2">
-                          <a
-                            href={getReceiptUrl(payment)}
-                            target="_blank"
-                            rel="noreferrer"
-                            download={getReceiptFilename(payment)}
+                          <button
+                            type="button"
+                            onClick={() => setViewingReceipt(payment)}
+                            className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-bold text-slate-800 hover:bg-slate-50"
+                          >
+                            <Eye className="h-4 w-4" /> {t('View')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadReceipt(payment)}
                             className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-bold text-white hover:bg-slate-700"
                           >
                             <Download className="h-4 w-4" /> {t('Download PDF')}
-                          </a>
+                          </button>
                           {!payment.is_void && (
                             <button
                               type="button"
@@ -474,7 +609,7 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
                               <button type="button" onClick={() => handleChequeStatusUpdate(payment.id, 'BOUNCED')} className="min-h-9 rounded-lg bg-rose-100 px-3 text-xs font-bold text-rose-900 hover:bg-rose-200">{t('Mark Bounced')}</button>
                             </>
                           )}
-                          {!payment.is_void && (
+                          {isSuperAdmin && !payment.is_void && (
                             <button type="button" onClick={() => handleVoidPayment(payment.id)} className="min-h-9 rounded-lg bg-slate-100 px-3 text-xs font-bold text-slate-800 hover:bg-rose-100 hover:text-rose-800">{t('Void Receipt')}</button>
                           )}
                         </div>
@@ -494,22 +629,21 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
                       <p className="mt-2 font-semibold text-slate-800">{t('Flat')} {payment.flat_number}</p>
                       <p className="truncate text-sm text-slate-600">{payment.resident_name}</p>
                     </div>
-                    <span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-bold ${
-                      payment.cheque_status === 'CLEARED'
-                        ? 'bg-emerald-50 text-emerald-800'
-                        : payment.cheque_status === 'BOUNCED'
-                        ? 'bg-rose-50 text-rose-800'
-                        : 'bg-amber-50 text-amber-800'
-                    }`}>{t(payment.cheque_status || 'CLEARED')}</span>
+                    <div className="shrink-0">
+                      <PaymentStatusBadge payment={payment} />
+                    </div>
                   </div>
                   <dl className="mt-3 grid grid-cols-2 gap-3 text-sm">
                     <div><dt className="text-xs font-semibold text-slate-500">{t('Date / Mode')}</dt><dd className="mt-0.5">{formatReceiptDate(payment.payment_date)} · {t(payment.payment_mode)}</dd></div>
                     <div><dt className="text-xs font-semibold text-slate-500">{t('Amount')}</dt><dd className="mt-0.5 font-extrabold text-emerald-700">{formatCurrency(payment.amount_received)}</dd></div>
                   </dl>
                   <div className="mt-4 grid grid-cols-2 gap-2">
-                    <a href={getReceiptUrl(payment)} target="_blank" rel="noreferrer" download={getReceiptFilename(payment)} className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-2 text-xs font-bold text-white hover:bg-slate-700">
+                    <button type="button" onClick={() => setViewingReceipt(payment)} className="col-span-2 inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2 text-xs font-bold text-slate-800 hover:bg-slate-50">
+                      <Eye className="h-4 w-4" /> {t('View Receipt')}
+                    </button>
+                    <button type="button" onClick={() => handleDownloadReceipt(payment)} className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-2 text-xs font-bold text-white hover:bg-slate-700">
                       <Download className="h-4 w-4" /> {t('Download PDF')}
-                    </a>
+                    </button>
                     {!payment.is_void && (
                       <button type="button" onClick={() => handleShareReceipt(payment)} className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg bg-emerald-700 px-2 text-xs font-bold text-white hover:bg-emerald-800">
                         <Send className="h-4 w-4" /> {t('Send on WhatsApp')}
@@ -521,7 +655,7 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
                         <button type="button" onClick={() => handleChequeStatusUpdate(payment.id, 'BOUNCED')} className="min-h-11 rounded-lg bg-rose-100 px-2 text-xs font-bold text-rose-900 hover:bg-rose-200">{t('Mark Bounced')}</button>
                       </>
                     )}
-                    {!payment.is_void && <button type="button" onClick={() => handleVoidPayment(payment.id)} className="col-span-2 min-h-11 rounded-lg bg-slate-100 px-3 text-xs font-bold text-slate-800 hover:bg-rose-100 hover:text-rose-800">{t('Void Receipt')}</button>}
+                    {isSuperAdmin && !payment.is_void && <button type="button" onClick={() => handleVoidPayment(payment.id)} className="col-span-2 min-h-11 rounded-lg bg-slate-100 px-3 text-xs font-bold text-slate-800 hover:bg-rose-100 hover:text-rose-800">{t('Void Receipt')}</button>}
                   </div>
                 </article>
                 ))}
@@ -530,6 +664,25 @@ export default function BillingPayments({ onCollectPayment, societyName = 'Rudra
           )}
         </section>
       )}
+
+      <QuickCollectModal
+        isOpen={quickCollectOpen}
+        onClose={() => setQuickCollectOpen(false)}
+        onPaymentSuccess={() => {
+          loadFlats();
+          loadDefaulters();
+          loadPayments();
+        }}
+        societyName={societyName}
+      />
+
+      <ReceiptViewerModal
+        receipt={viewingReceipt}
+        settings={societySettings}
+        onClose={() => setViewingReceipt(null)}
+        onDownloadPdf={handleDownloadReceipt}
+        onShareWhatsApp={handleShareReceipt}
+      />
     </div>
   );
 }

@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, Float, Boolean, Date, ForeignKey, DateTime, JSON
+from sqlalchemy import Column, Integer, String, Float, Boolean, Date, ForeignKey, DateTime, JSON, Text
 from sqlalchemy.orm import relationship
 from backend.database import Base
 
@@ -16,9 +16,18 @@ class SystemSetting(Base):
     self_occupied_rate = Column(Float, default=500.0)
     rented_rate = Column(Float, default=800.0)
     late_fee_amount = Column(Float, default=100.0)
+    late_fee_enabled = Column(Boolean, default=True)
+    grace_period_days = Column(Integer, default=10)
+    late_fee_frequency = Column(String, default="ONCE_PER_BILL")  # ONCE_PER_BILL, ONCE_PER_PAYMENT, MONTHLY_RECURRING
     due_day_of_month = Column(Integer, default=10)
     receipt_prefix = Column(String, default="SOC/2026-27/")
     last_receipt_number = Column(Integer, default=0)
+    society_upi_id = Column(String, nullable=True)
+    receipt_paper_size = Column(String, default="A4")  # A4 or A5
+    authorized_signatory_label = Column(String, default="Authorized Signatory")
+    society_logo_data = Column(Text, nullable=True)
+    signature_image_data = Column(Text, nullable=True)
+    stamp_image_data = Column(Text, nullable=True)
 
 
 class User(Base):
@@ -43,6 +52,7 @@ class Flat(Base):
     flat_type = Column(String, default="1 BHK")
     occupancy_status = Column(String, default="SELF_OCCUPIED")
     advance_credit_balance = Column(Float, default=0.0)
+    last_reminded_at = Column(DateTime, nullable=True)
 
     users = relationship("User", back_populates="flat")
     residents = relationship("Resident", back_populates="flat")
@@ -76,6 +86,11 @@ class MaintenanceBill(Base):
     base_amount = Column(Float, nullable=False)
     arrears_amount = Column(Float, default=0.0)
     late_fee = Column(Float, default=0.0)
+    late_fee_waived = Column(Boolean, default=False)
+    late_fee_waiver_reason = Column(String, nullable=True)
+    late_fee_waived_by = Column(String, nullable=True)
+    late_fee_waived_at = Column(DateTime, nullable=True)
+    late_fee_manual = Column(Boolean, default=False)
     total_payable = Column(Float, nullable=False)
     amount_paid = Column(Float, default=0.0)
     due_date = Column(Date, nullable=False)
@@ -101,8 +116,11 @@ class Payment(Base):
     transaction_ref = Column(String, nullable=True)
     upi_reference = Column(String, nullable=True)
     months_covered = Column(String, nullable=True)
+    settlement_status = Column(String, default="PAID")  # ADVANCE, PAID
+    advance_remaining = Column(Float, default=0.0)
     is_void = Column(Boolean, default=False)
     void_reason = Column(String, nullable=True)
+    allocations = Column(JSON, nullable=True)
     whatsapp_sent_at = Column(DateTime, nullable=True)
     created_by = Column(String, nullable=True)
 

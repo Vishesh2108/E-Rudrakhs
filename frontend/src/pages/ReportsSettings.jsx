@@ -1,19 +1,26 @@
 import { useEffect, useMemo, useState } from 'react';
-import api from '../api';
+import api, { downloadAuthFile } from '../api';
 import { useLang } from '../context/LanguageContext';
+import ModernReceipt from '../components/ModernReceipt';
 import {
   Building2,
+  CalendarPlus,
   CheckCircle,
   Download,
+  Eye,
   FileUp,
   FileSpreadsheet,
   History,
+  ImagePlus,
   LoaderCircle,
   Palette,
+  PenTool,
   Search,
   Save,
   ShieldCheck,
   SlidersHorizontal,
+  Stamp,
+  Trash2,
   UserPlus,
 } from 'lucide-react';
 
@@ -54,8 +61,74 @@ const initialSettings = {
   self_occupied_rate: 500,
   rented_rate: 800,
   late_fee_amount: 100,
+  late_fee_enabled: true,
+  grace_period_days: 10,
+  late_fee_frequency: 'ONCE_PER_BILL',
+  due_day_of_month: 10,
   receipt_footer_note: 'Thank you for timely maintenance payment.',
   receipt_theme_color: '#02AFF8',
+  society_upi_id: '',
+  receipt_paper_size: 'A4',
+  authorized_signatory_label: 'Authorized Signatory',
+  society_logo_data: '',
+  signature_image_data: '',
+  stamp_image_data: '',
+};
+
+const readAndResizeBrandingImage = (file, maxDimension = 640) =>
+  new Promise((resolve, reject) => {
+    if (!file) {
+      reject(new Error('No file selected.'));
+      return;
+    }
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/webp'];
+    if (!allowedTypes.includes(file.type)) {
+      reject(new Error('Please upload a PNG, JPG, or WebP image.'));
+      return;
+    }
+    if (file.size > 4 * 1024 * 1024) {
+      reject(new Error('Image file must be under 4 MB.'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read the selected image.'));
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const img = new Image();
+      img.onerror = () => reject(new Error('Invalid image file.'));
+      img.onload = () => {
+        const largest = Math.max(img.width || 0, img.height || 0);
+        if (!largest || (largest <= maxDimension && dataUrl.length <= 450000)) {
+          resolve(dataUrl);
+          return;
+        }
+        const scale = Math.min(1, maxDimension / largest);
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = canvas.getContext('2d');
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        // Preserve alpha channel for PNG/WebP logos, signatures, and stamps
+        const outputMime = file.type === 'image/jpeg' ? 'image/jpeg' : 'image/png';
+        resolve(outputMime === 'image/jpeg' ? canvas.toDataURL('image/jpeg', 0.88) : canvas.toDataURL('image/png'));
+      };
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+
+const computeNextFyPrefix = (currentPrefix) => {
+  const prefix = String(currentPrefix || 'SOC/2026-27/');
+  const match = prefix.match(/(\d{4})-(\d{2,4})/);
+  if (match) {
+    const nextStart = Number(match[1]) + 1;
+    const nextEnd = match[2].length === 4 ? String(nextStart + 1) : String((nextStart + 1) % 100).padStart(2, '0');
+    return prefix.replace(match[0], `${nextStart}-${nextEnd}`);
+  }
+  const now = new Date();
+  const startYear = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+  return `SOC/${startYear + 1}-${String((startYear + 2) % 100).padStart(2, '0')}/`;
 };
 
 const formatAction = (action) => String(action || 'UPDATE')
@@ -82,16 +155,21 @@ const getLogDescription = (log, t) => {
   return `${actor} ${action}${record}.`;
 };
 
-const inputClass = 'min-h-12 w-full rounded-xl border border-slate-300 bg-white px-3 text-base text-slate-800 outline-none transition focus:border-sky-500 focus:ring-2 focus:ring-sky-100';
-const labelClass = 'mb-1.5 block text-sm font-bold text-slate-700';
+const inputClass = 'min-h-11 w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 text-sm font-medium text-slate-900 outline-none transition focus:border-sky-500 focus:bg-white focus:ring-4 focus:ring-sky-500/10';
+const labelClass = 'mb-1.5 block text-xs font-bold uppercase tracking-wide text-slate-600';
 
-export default function ReportsSettings() {
+export default function ReportsSettings({ onSettingsUpdated }) {
   const { t } = useLang();
+  const role = localStorage.getItem('role') || 'SUPER_ADMIN';
+  const isSuperAdmin = role === 'SUPER_ADMIN';
   const [settings, setSettings] = useState(null);
   const [logs, setLogs] = useState([]);
   const [users, setUsers] = useState([]);
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [previewingPdf, setPreviewingPdf] = useState(false);
+  const [brandingError, setBrandingError] = useState('');
+  const [rollingOverFy, setRollingOverFy] = useState(false);
   const [auditSearch, setAuditSearch] = useState('');
   const [settingsLoadError, setSettingsLoadError] = useState('');
   const [logsLoadError, setLogsLoadError] = useState('');
@@ -130,18 +208,21 @@ export default function ReportsSettings() {
         setSettingsLoadError(t('Could not load society settings. Please refresh the page to try again.'));
         console.error('Unable to load society settings', err);
       });
-    api.get('/api/audit-logs')
-      .then((res) => {
-        setLogs(res.data);
-        setLogsLoadError('');
-      })
-      .catch((err) => {
-        setLogsLoadError(t('Could not load the activity log. Please refresh the page to try again.'));
-        console.error('Unable to load activity log', err);
-      });
+    if (isSuperAdmin) {
+      api.get('/api/audit-logs')
+        .then((res) => {
+          setLogs(res.data);
+          setLogsLoadError('');
+        })
+        .catch((err) => {
+          setLogsLoadError(t('Could not load the activity log. Please refresh the page to try again.'));
+          console.error('Unable to load activity log', err);
+        });
+    }
   };
 
   const loadUsers = () => {
+    if (!isSuperAdmin) return;
     setLoadingUsers(true);
     api.get('/api/users')
       .then((res) => {
@@ -160,14 +241,63 @@ export default function ReportsSettings() {
     loadUsers();
   }, []);
 
+  const buildSettingsPayload = (currentSettings) => ({
+    ...currentSettings,
+    next_receipt_serial_no: Number(currentSettings?.last_receipt_number || 0) + 1,
+    society_logo_data: currentSettings?.society_logo_data || '',
+    signature_image_data: currentSettings?.signature_image_data || '',
+    stamp_image_data: currentSettings?.stamp_image_data || '',
+    receipt_paper_size: currentSettings?.receipt_paper_size || 'A4',
+    authorized_signatory_label: currentSettings?.authorized_signatory_label || 'Authorized Signatory',
+  });
+
+  const handleBrandingUpload = async (field, maxDim, event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setBrandingError('');
+    try {
+      const encoded = await readAndResizeBrandingImage(file, maxDim);
+      updateSetting(field, encoded);
+    } catch (err) {
+      setBrandingError(err.message || t('Could not process the selected image.'));
+    }
+  };
+
+  const handlePreviewActualPdf = async () => {
+    if (!settings) return;
+    setPreviewingPdf(true);
+    try {
+      const response = await api.post(
+        '/api/settings/receipt-preview-pdf',
+        buildSettingsPayload(settings),
+        { responseType: 'blob' },
+      );
+      const blob = new Blob([response.data], { type: 'application/pdf' });
+      const blobUrl = window.URL.createObjectURL(blob);
+      const opened = window.open(blobUrl, '_blank', 'noopener,noreferrer');
+      if (!opened) {
+        const link = document.createElement('a');
+        link.href = blobUrl;
+        link.download = `Sample_Receipt_${settings.receipt_paper_size || 'A4'}.pdf`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      }
+      setTimeout(() => window.URL.revokeObjectURL(blobUrl), 60000);
+    } catch (err) {
+      alert(err.response?.data?.detail || t('Could not generate receipt PDF preview.'));
+    } finally {
+      setPreviewingPdf(false);
+    }
+  };
+
   const handleSaveSettings = async (event) => {
     event.preventDefault();
     setSavingSettings(true);
     try {
-      await api.put('/api/settings', {
-        ...settings,
-        next_receipt_serial_no: Number(settings.last_receipt_number || 0) + 1,
-      });
+      await api.put('/api/settings', buildSettingsPayload(settings));
+      onSettingsUpdated?.(settings.society_name);
       alert(t('Society settings saved.'));
       loadSettingsAndLogs();
     } catch (err) {
@@ -195,35 +325,41 @@ export default function ReportsSettings() {
 
   const handleDownloadCA = async () => {
     try {
-      const res = await api.get('/api/reports/ca-export', { responseType: 'blob' });
-      const url = window.URL.createObjectURL(res.data);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = 'Rudraksh_Society_Year_End_CA_Report.xlsx';
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.URL.revokeObjectURL(url);
+      await downloadAuthFile('/api/reports/ca-export', 'Rudraksh_Society_Year_End_CA_Report.xlsx');
     } catch (err) {
       alert(err.response?.data?.detail || t('Could not download the year-end CA report.'));
     }
   };
 
-  const handleDownloadImportTemplate = async () => {
-    let downloadUrl;
+  const handleFinancialYearRollover = async () => {
+    if (!settings) return;
+    const nextPrefix = computeNextFyPrefix(settings.receipt_prefix);
+    const confirmed = window.confirm(
+      `Start New Financial Year?\n\n1. Download full Year-End CA Excel backup first\n2. Change Receipt Prefix from "${settings.receipt_prefix}" to "${nextPrefix}"\n3. Reset Next Receipt Serial No. to 1\n\nAll existing pending dues and advance balances remain untouched.`,
+    );
+    if (!confirmed) return;
+
+    setRollingOverFy(true);
     try {
-      const response = await api.get('/api/import/template', { responseType: 'blob' });
-      downloadUrl = window.URL.createObjectURL(response.data);
-      const link = document.createElement('a');
-      link.href = downloadUrl;
-      link.download = 'E_Society_Import_Template.xlsx';
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
+      await downloadAuthFile('/api/reports/ca-export', 'Society_Year_End_CA_Backup.xlsx');
+      await api.put('/api/settings', {
+        receipt_prefix: nextPrefix,
+        next_receipt_serial_no: 1,
+      });
+      loadSettingsAndLogs();
+      alert(`Financial year rolled over! New receipt prefix is ${nextPrefix} starting at 0001.`);
+    } catch (err) {
+      alert(err.response?.data?.detail || t('Could not complete financial year rollover.'));
+    } finally {
+      setRollingOverFy(false);
+    }
+  };
+
+  const handleDownloadImportTemplate = async () => {
+    try {
+      await downloadAuthFile('/api/import/template', 'E_Society_Import_Template.xlsx');
     } catch (err) {
       setImportError(err.response?.data?.detail || t('Could not download the sample template.'));
-    } finally {
-      if (downloadUrl) window.setTimeout(() => window.URL.revokeObjectURL(downloadUrl), 1000);
     }
   };
 
@@ -618,7 +754,7 @@ export default function ReportsSettings() {
 
       {settingsLoadError && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm font-semibold text-rose-800">{settingsLoadError}</p>}
       {settings && (
-        <div className="grid grid-cols-1 items-start gap-6 md:grid-cols-2">
+        <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)]">
           <form onSubmit={handleSaveSettings} className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
             <div className="flex items-center gap-3 border-b border-slate-100 pb-4">
               <span className="rounded-xl bg-indigo-50 p-2.5 text-indigo-700"><SlidersHorizontal className="h-5 w-5" /></span>
@@ -628,43 +764,233 @@ export default function ReportsSettings() {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <div>
-                <label className={labelClass}>{t('Society Name')}</label>
-                <input value={settings.society_name || ''} onChange={(e) => updateSetting('society_name', e.target.value)} className={inputClass} />
+            <div className="space-y-4 rounded-2xl border border-slate-200/80 bg-slate-50/50 p-4">
+              <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500">{t('Society Profile & Receipt Identity')}</p>
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div>
+                  <label className={labelClass}>{t('Society Name')}</label>
+                  <input value={settings.society_name || ''} onChange={(e) => updateSetting('society_name', e.target.value)} className={inputClass} />
+                </div>
+                <div>
+                  <label className={labelClass}>{t('Registration No.')}</label>
+                  <input value={settings.registration_no || ''} onChange={(e) => updateSetting('registration_no', e.target.value)} className={inputClass} />
+                </div>
+                <div className="md:col-span-2">
+                  <label className={labelClass}>{t('Society Address')}</label>
+                  <input value={settings.society_address || ''} onChange={(e) => updateSetting('society_address', e.target.value)} className={inputClass} />
+                </div>
+                <div>
+                  <label className={labelClass}>{t('Receipt Prefix')}</label>
+                  <input value={settings.receipt_prefix || ''} onChange={(e) => updateSetting('receipt_prefix', e.target.value)} placeholder="SOC/2026-27/" className={inputClass} />
+                </div>
+                <div>
+                  <label className={labelClass}>{t('Next Receipt Serial No.')}</label>
+                  <input required min="1" step="1" type="number" value={Number(settings.last_receipt_number || 0) + 1} onChange={(e) => updateSetting('last_receipt_number', Math.max(0, Number(e.target.value) - 1))} className={inputClass} />
+                </div>
+                <div className="md:col-span-2">
+                  <label className={labelClass}>{t('Society UPI ID')}</label>
+                  <input value={settings.society_upi_id || ''} onChange={(e) => updateSetting('society_upi_id', e.target.value)} placeholder="e.g. rudrakshsociety@sbi" className={inputClass} />
+                </div>
               </div>
-              <div>
-                <label className={labelClass}>{t('Registration No.')}</label>
-                <input value={settings.registration_no || ''} onChange={(e) => updateSetting('registration_no', e.target.value)} className={inputClass} />
+            </div>
+
+            <div className="space-y-4 rounded-2xl border border-slate-200/80 bg-slate-50/50 p-4">
+              <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500">{t('Monthly Maintenance Rates')}</p>
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div>
+                  <label className={labelClass}>{t('Self-Occupied Rate (₹)')}</label>
+                  <input type="number" min="0" value={settings.self_occupied_rate ?? 500} onChange={(e) => updateSetting('self_occupied_rate', Number(e.target.value))} className={inputClass} />
+                </div>
+                <div>
+                  <label className={labelClass}>{t('Rented Rate (₹)')}</label>
+                  <input type="number" min="0" value={settings.rented_rate ?? 800} onChange={(e) => updateSetting('rented_rate', Number(e.target.value))} className={inputClass} />
+                </div>
               </div>
-              <div className="md:col-span-2">
-                <label className={labelClass}>{t('Society Address')}</label>
-                <input value={settings.society_address || ''} onChange={(e) => updateSetting('society_address', e.target.value)} className={inputClass} />
+            </div>
+
+            <div className="space-y-4 rounded-2xl border border-amber-200/90 bg-amber-50/40 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-xs font-extrabold uppercase tracking-wider text-amber-900">{t('Late Fee Policy')}</p>
+                  <p className="text-xs text-slate-600 mt-0.5">Configure when and how late payment charges apply.</p>
+                </div>
+                <label className="inline-flex cursor-pointer items-center gap-2.5 rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-bold text-slate-800 shadow-xs">
+                  <input
+                    type="checkbox"
+                    checked={settings.late_fee_enabled ?? true}
+                    onChange={(e) => updateSetting('late_fee_enabled', e.target.checked)}
+                    className="h-4 w-4 accent-sky-700"
+                  />
+                  <span>{t('Enable Late Fees')}</span>
+                </label>
               </div>
-              <div>
-                <label className={labelClass}>{t('Receipt Prefix')}</label>
-                <input value={settings.receipt_prefix || ''} onChange={(e) => updateSetting('receipt_prefix', e.target.value)} placeholder="SOC/2026-27/" className={inputClass} />
+
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div>
+                  <label className={labelClass}>{t('Due Day of Month')}</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="31"
+                    value={settings.due_day_of_month ?? 10}
+                    onChange={(e) => updateSetting('due_day_of_month', Math.min(31, Math.max(1, Number(e.target.value) || 1)))}
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className={labelClass}>{t('Grace Period (Days)')}</label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="60"
+                    disabled={!(settings.late_fee_enabled ?? true)}
+                    value={settings.grace_period_days ?? 10}
+                    onChange={(e) => updateSetting('grace_period_days', Math.min(60, Math.max(0, Number(e.target.value) || 0)))}
+                    className={`${inputClass} disabled:opacity-50`}
+                  />
+                </div>
+                <div>
+                  <label className={labelClass}>{t('Late Fee (₹)')}</label>
+                  <input
+                    type="number"
+                    min="0"
+                    disabled={!(settings.late_fee_enabled ?? true)}
+                    value={settings.late_fee_amount ?? 100}
+                    onChange={(e) => updateSetting('late_fee_amount', Math.max(0, Number(e.target.value) || 0))}
+                    className={`${inputClass} disabled:opacity-50`}
+                  />
+                </div>
+                <div>
+                  <label className={labelClass}>{t('Late Fee Frequency')}</label>
+                  <select
+                    disabled={!(settings.late_fee_enabled ?? true)}
+                    value={settings.late_fee_frequency || 'ONCE_PER_BILL'}
+                    onChange={(e) => updateSetting('late_fee_frequency', e.target.value)}
+                    className={`${inputClass} disabled:opacity-50`}
+                  >
+                    <option value="ONCE_PER_BILL">{t('Once per Overdue Bill')}</option>
+                    <option value="ONCE_PER_PAYMENT">{t('Once per Delayed Payment')}</option>
+                    <option value="MONTHLY_RECURRING">{t('Monthly Recurring')}</option>
+                  </select>
+                </div>
               </div>
-              <div>
-                <label className={labelClass}>{t('Next Receipt Serial No.')}</label>
-                <input required min="1" step="1" type="number" value={Number(settings.last_receipt_number || 0) + 1} onChange={(e) => updateSetting('last_receipt_number', Math.max(0, Number(e.target.value) - 1))} className={inputClass} />
+
+              <div className="rounded-xl border border-amber-200 bg-white px-3.5 py-2.5 text-xs font-semibold text-slate-700">
+                {(settings.late_fee_enabled ?? true) ? (
+                  <>
+                    Example: Bill due on day <strong>{settings.due_day_of_month ?? 10}</strong> +{' '}
+                    <strong>{settings.grace_period_days ?? 10}</strong> grace days → Late fee of{' '}
+                    <strong>₹{Number(settings.late_fee_amount ?? 100).toLocaleString('en-IN')}</strong> applies after day{' '}
+                    <strong>{Math.min(31, Number(settings.due_day_of_month ?? 10) + Number(settings.grace_period_days ?? 10))}</strong>.
+                  </>
+                ) : (
+                  'Late fees are currently disabled. No automatic penalty will be added to overdue bills.'
+                )}
               </div>
-              <div>
-                <label className={labelClass}>{t('Self-Occupied Rate (₹)')}</label>
-                <input type="number" min="0" value={settings.self_occupied_rate ?? 500} onChange={(e) => updateSetting('self_occupied_rate', Number(e.target.value))} className={inputClass} />
+            </div>
+
+            <div>
+              <label className={labelClass}>{t('Receipt Footer Note')}</label>
+              <textarea rows="3" value={settings.receipt_footer_note || ''} onChange={(e) => updateSetting('receipt_footer_note', e.target.value)} className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm font-medium text-slate-900 outline-none transition focus:border-sky-500 focus:bg-white focus:ring-4 focus:ring-sky-500/10" />
+            </div>
+
+            <div className="space-y-4 rounded-2xl border border-slate-200/80 bg-slate-50/50 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500">{t('Receipt Branding, Signature & Stamp')}</p>
+                <span className="text-[11px] font-medium text-slate-500">{t('Transparent PNG works best for signature & stamp')}</span>
               </div>
-              <div>
-                <label className={labelClass}>{t('Rented Rate (₹)')}</label>
-                <input type="number" min="0" value={settings.rented_rate ?? 800} onChange={(e) => updateSetting('rented_rate', Number(e.target.value))} className={inputClass} />
+
+              {brandingError && (
+                <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">{brandingError}</p>
+              )}
+
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div>
+                  <label className={labelClass}>{t('Receipt Paper Size')}</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {[
+                      { value: 'A4', label: t('A4 Portrait') },
+                      { value: 'A5', label: t('A5 Landscape') },
+                    ].map((opt) => {
+                      const active = (settings.receipt_paper_size || 'A4') === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => updateSetting('receipt_paper_size', opt.value)}
+                          className={`min-h-11 rounded-xl border px-3 text-xs font-bold transition ${
+                            active
+                              ? 'border-sky-600 bg-sky-50 text-sky-900 ring-2 ring-sky-200'
+                              : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div>
+                  <label className={labelClass}>{t('Signatory Label')}</label>
+                  <input
+                    value={settings.authorized_signatory_label || ''}
+                    onChange={(e) => updateSetting('authorized_signatory_label', e.target.value)}
+                    placeholder="Authorized Signatory"
+                    className={inputClass}
+                  />
+                </div>
               </div>
-              <div>
-                <label className={labelClass}>{t('Late Fee (₹)')}</label>
-                <input type="number" min="0" value={settings.late_fee_amount ?? 100} onChange={(e) => updateSetting('late_fee_amount', Number(e.target.value))} className={inputClass} />
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                {[
+                  { field: 'society_logo_data', label: t('Society Logo'), icon: ImagePlus, maxDim: 500, acceptText: t('Header emblem') },
+                  { field: 'signature_image_data', label: t('Authorized Signature'), icon: PenTool, maxDim: 600, acceptText: t('Treasurer / Chairman') },
+                  { field: 'stamp_image_data', label: t('Society Stamp / Seal'), icon: Stamp, maxDim: 500, acceptText: t('Official seal') },
+                ].map((item) => {
+                  const Icon = item.icon;
+                  const value = settings[item.field];
+                  return (
+                    <div key={item.field} className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-3">
+                      <div className="flex items-center gap-2">
+                        <Icon className="h-4 w-4 text-sky-700" />
+                        <span className="text-xs font-extrabold text-slate-800">{item.label}</span>
+                      </div>
+                      <div className="my-2.5 flex h-20 items-center justify-center overflow-hidden rounded-lg border border-dashed border-slate-200 bg-slate-50 p-2">
+                        {value ? (
+                          <img src={value} alt={item.label} className="max-h-full max-w-full object-contain" />
+                        ) : (
+                          <span className="text-center text-[11px] font-medium text-slate-400">{item.acceptText}</span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <label className="inline-flex min-h-9 flex-1 cursor-pointer items-center justify-center rounded-lg border border-slate-300 bg-slate-50 px-2 text-xs font-bold text-slate-800 hover:bg-slate-100">
+                          {value ? t('Replace') : t('Upload')}
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            onChange={(e) => handleBrandingUpload(item.field, item.maxDim, e)}
+                            className="hidden"
+                          />
+                        </label>
+                        {value && (
+                          <button
+                            type="button"
+                            onClick={() => updateSetting(item.field, '')}
+                            title={t('Remove')}
+                            aria-label={`${t('Remove')} ${item.label}`}
+                            className="inline-flex min-h-9 items-center justify-center rounded-lg border border-rose-200 bg-rose-50 px-2 text-rose-700 hover:bg-rose-100"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
-              <div className="md:col-span-2">
-                <label className={labelClass}>{t('Receipt Footer Note')}</label>
-                <textarea rows="3" value={settings.receipt_footer_note || ''} onChange={(e) => updateSetting('receipt_footer_note', e.target.value)} className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-base text-slate-800 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100" />
-              </div>
+              <p className="text-xs text-slate-500">
+                {t('When neither signature nor stamp is uploaded, receipts automatically print: "Digitally generated receipt. No physical signature or stamp is required."')}
+              </p>
             </div>
 
             <fieldset>
@@ -694,28 +1020,83 @@ export default function ReportsSettings() {
             </button>
           </form>
 
-          <aside className="rounded-2xl border border-slate-200 bg-slate-50 p-5 shadow-sm">
-            <h3 className="mb-4 text-lg font-extrabold text-slate-900">{t('Live Mini Receipt Preview')}</h3>
-            <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-              <div className="h-2" style={{ backgroundColor: settings.receipt_theme_color || '#02AFF8' }} />
-              <div className="space-y-4 p-5">
-                <div className="flex items-start gap-3">
-                  <Building2 className="mt-0.5 h-5 w-5 shrink-0" style={{ color: settings.receipt_theme_color || '#02AFF8' }} />
-                  <div className="min-w-0">
-                    <p className="break-words text-base font-extrabold text-slate-900">{settings.society_name || t('Society Name')}</p>
-                    <p className="mt-1 text-xs leading-relaxed text-slate-600">{settings.society_address || t('Society address')}</p>
-                    <p className="mt-1 text-xs text-slate-500">{t('Reg. No.')} {settings.registration_no || '—'}</p>
-                  </div>
-                </div>
-                <div className="border-y border-dashed border-slate-300 py-3">
-                  <div className="flex justify-between gap-2 text-sm"><span className="text-slate-600">{t('Receipt')}</span><strong className="text-right text-slate-900">{settings.receipt_prefix || ''}{String(Number(settings.last_receipt_number || 0) + 1).padStart(4, '0')}</strong></div>
-                  <div className="mt-2 flex justify-between text-sm"><span className="text-slate-600">{t('Date')}</span><strong>{new Date().toLocaleDateString('en-IN')}</strong></div>
-                  <div className="mt-3 flex justify-between text-sm"><span>{t('Maintenance payment')}</span><strong>₹{Number(settings.self_occupied_rate || 0).toLocaleString('en-IN')}</strong></div>
-                  <div className="mt-3 flex justify-between border-t border-slate-100 pt-3 text-base font-extrabold"><span>{t('Total')}</span><span style={{ color: settings.receipt_theme_color || '#02AFF8' }}>₹{Number(settings.self_occupied_rate || 0).toLocaleString('en-IN')}</span></div>
-                </div>
-                <p className="text-xs leading-relaxed text-slate-600">{settings.receipt_footer_note || t('Receipt footer note')}</p>
+          <aside className="rounded-2xl border border-slate-200 bg-slate-100/80 p-4 shadow-sm sm:p-5">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-lg font-extrabold text-slate-900">{t('Live Receipt Preview')}</h3>
+                <p className="text-xs text-slate-600">{t('Updates instantaneously with sample data matching your PDF layout.')}</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-700">
+                  {settings.receipt_paper_size || 'A4'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handlePreviewActualPdf}
+                  disabled={previewingPdf}
+                  className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-60"
+                >
+                  {previewingPdf ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Eye className="h-3.5 w-3.5" />}
+                  {previewingPdf ? t('Generating…') : t('Preview Actual PDF')}
+                </button>
               </div>
             </div>
+
+            <ModernReceipt
+              compact
+              settings={settings}
+              receipt={{
+                receipt_number: `${settings.receipt_prefix || 'SOC/2026-27/'}${String(Number(settings.last_receipt_number || 0) + 1).padStart(4, '0')}`,
+                payment_date: new Date().toISOString().slice(0, 10),
+                flat_number: '1-101',
+                resident_name: 'Rajeshbhai Patel',
+                occupancy_status: 'SELF_OCCUPIED',
+                payment_mode: 'UPI',
+                upi_reference: 'UTR419283746512',
+                cheque_status: 'CLEARED',
+                created_by: 'Treasurer',
+                amount_received: Number(settings.self_occupied_rate || 500) + (settings.late_fee_enabled === false ? 0 : Number(settings.late_fee_amount || 100)),
+                remaining_due: 0,
+                advance_balance: 0,
+              }}
+              lineItems={[
+                {
+                  description: 'Monthly Maintenance Charges',
+                  detail: 'Dec 2026 (Self-Occupied)',
+                  amount: Number(settings.self_occupied_rate || 500),
+                },
+                ...(settings.late_fee_enabled === false || Number(settings.late_fee_amount || 0) <= 0
+                  ? []
+                  : [{
+                      description: 'Late Payment Fee',
+                      detail: 'Dec 2026',
+                      amount: Number(settings.late_fee_amount || 100),
+                    }]),
+              ]}
+            />
+
+            {isSuperAdmin && (
+              <div className="mt-5 rounded-xl border border-amber-200 bg-amber-50 p-4 space-y-3">
+                <div className="flex items-start gap-2.5">
+                  <CalendarPlus className="mt-0.5 h-5 w-5 shrink-0 text-amber-800" />
+                  <div>
+                    <h4 className="text-sm font-extrabold text-amber-950">{t('Financial Year Rollover')}</h4>
+                    <p className="mt-1 text-xs leading-relaxed text-amber-900">
+                      {t('Downloads a Year-End CA Excel backup first, advances your receipt prefix to the next financial year, and resets the receipt serial to 0001 while keeping pending dues and advances intact.')}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleFinancialYearRollover}
+                  disabled={rollingOverFy}
+                  className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-amber-700 px-4 text-sm font-bold text-white hover:bg-amber-800 disabled:opacity-60"
+                >
+                  {rollingOverFy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <CalendarPlus className="h-4 w-4" />}
+                  {rollingOverFy ? t('Rolling over…') : t('Start New Financial Year')}
+                </button>
+              </div>
+            )}
           </aside>
         </div>
       )}

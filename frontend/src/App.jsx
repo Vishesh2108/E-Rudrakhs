@@ -24,6 +24,15 @@ export default function App() {
   const [societyName, setSocietyName] = useState('Rudraksh Society');
 
   const role = localStorage.getItem('role') || 'SUPER_ADMIN';
+  const isSuperAdmin = role === 'SUPER_ADMIN';
+
+  useEffect(() => {
+    const handleAuthExpired = () => {
+      setIsAuth(false);
+    };
+    window.addEventListener('auth-expired', handleAuthExpired);
+    return () => window.removeEventListener('auth-expired', handleAuthExpired);
+  }, []);
 
   useEffect(() => {
     if (!isAuth) return;
@@ -31,6 +40,12 @@ export default function App() {
       .then((res) => setSocietyName(res.data?.society_name || 'Rudraksh Society'))
       .catch((err) => console.error('Unable to load society name', err));
   }, [isAuth]);
+
+  useEffect(() => {
+    if (activeTab === 'reports' && !isSuperAdmin) {
+      setActiveTab('dashboard');
+    }
+  }, [activeTab, isSuperAdmin]);
 
   if (!isAuth) {
     return <Login onLogin={() => setIsAuth(true)} />;
@@ -48,7 +63,7 @@ export default function App() {
     { id: 'flats', label: lang === 'gu' ? 'ફ્લેટ' : 'Flats', icon: Building2 },
     { id: 'billing', label: lang === 'gu' ? 'બિલિંગ' : 'Billing', icon: Receipt },
     { id: 'expenses', label: lang === 'gu' ? 'ખર્ચ' : 'Expenses', icon: Wallet },
-    { id: 'reports', label: lang === 'gu' ? 'સેટિંગ્સ' : 'Settings', icon: Settings },
+    ...(isSuperAdmin ? [{ id: 'reports', label: lang === 'gu' ? 'સેટિંગ્સ' : 'Settings', icon: Settings }] : []),
   ];
 
   const renderLanguageSwitch = (compact = false) => (
@@ -63,7 +78,7 @@ export default function App() {
         aria-pressed={lang === 'en'}
         className={`rounded-full px-2.5 py-1.5 text-xs font-bold transition ${
           lang === 'en' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-300 hover:text-white'
-        } ${compact ? 'px-2 text-[10px]' : ''}`}
+        } ${compact ? 'px-2 py-1 text-[10px]' : ''}`}
       >
         English
       </button>
@@ -73,7 +88,7 @@ export default function App() {
         aria-pressed={lang === 'gu'}
         className={`rounded-full px-2.5 py-1.5 text-xs font-bold transition ${
           lang === 'gu' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-300 hover:text-white'
-        } ${compact ? 'px-2 text-[10px]' : ''}`}
+        } ${compact ? 'px-2 py-1 text-[10px]' : ''}`}
       >
         ગુજરાતી
       </button>
@@ -90,8 +105,25 @@ export default function App() {
     <div className="min-h-screen flex bg-slate-100 font-sans text-slate-800">
       {/* Mobile Top Header */}
       <header className="fixed inset-x-0 top-0 z-40 flex h-16 items-center justify-between gap-2 bg-slate-900 px-3 text-white shadow-md md:hidden">
-        <h1 className="min-w-0 flex-1 truncate text-sm font-black tracking-tight text-[#02AFF8]">{societyName}</h1>
-        {renderLanguageSwitch(true)}
+        <div className="min-w-0 flex-1">
+          <h1 className="truncate text-sm font-black tracking-tight text-[#02AFF8]">{societyName}</h1>
+          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-sky-300">
+            <Shield className="h-2.5 w-2.5 shrink-0" />
+            <span className="truncate">{t(role)}</span>
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {renderLanguageSwitch(true)}
+          <button
+            type="button"
+            onClick={handleLogout}
+            aria-label={t('Logout')}
+            title={t('Logout')}
+            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-slate-700 bg-slate-800 text-slate-200 hover:bg-rose-600 hover:text-white"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </header>
 
       {/* Sidebar Navigation */}
@@ -138,17 +170,19 @@ export default function App() {
             <span className="text-xs font-semibold text-slate-400">{t('Language')}</span>
             {renderLanguageSwitch()}
           </div>
-          <button
-            onClick={() => setActiveTab('reports')}
-            className={`w-full flex min-h-11 items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-bold transition-all ${
-              activeTab === 'reports'
-                ? 'bg-[#02AFF8] text-white shadow-md'
-                : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-            }`}
-          >
-            <Settings className="w-4 h-4 shrink-0" />
-            <span>{t('Settings & Audit Log')}</span>
-          </button>
+          {isSuperAdmin && (
+            <button
+              onClick={() => setActiveTab('reports')}
+              className={`w-full flex min-h-11 items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-bold transition-all ${
+                activeTab === 'reports'
+                  ? 'bg-[#02AFF8] text-white shadow-md'
+                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              }`}
+            >
+              <Settings className="w-4 h-4 shrink-0" />
+              <span>{t('Settings & Audit Log')}</span>
+            </button>
+          )}
           <button
             onClick={handleLogout}
             className="w-full flex min-h-11 items-center gap-3 px-3.5 py-2.5 text-sm font-bold text-slate-300 rounded-xl hover:bg-rose-600 hover:text-white transition-all"
@@ -161,15 +195,17 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="min-w-0 flex-1 p-4 pt-20 pb-20 md:p-8 md:pb-8">
-        {activeTab === 'dashboard' && <Dashboard setActiveTab={setActiveTab} />}
+        {activeTab === 'dashboard' && <Dashboard setActiveTab={setActiveTab} societyName={societyName} />}
         {activeTab === 'flats' && <Flats societyName={societyName} />}
         {activeTab === 'billing' && <BillingPayments onCollectPayment={() => setActiveTab('flats')} societyName={societyName} />}
         {activeTab === 'expenses' && <ExpensesCashBank />}
-        {activeTab === 'reports' && <ReportsSettings />}
+        {activeTab === 'reports' && isSuperAdmin && (
+          <ReportsSettings onSettingsUpdated={(nextName) => setSocietyName(nextName || 'Rudraksh Society')} />
+        )}
       </main>
 
       <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-slate-800 bg-slate-900 text-white md:hidden" aria-label="Mobile navigation">
-        <div className="grid grid-cols-5">
+        <div className={`grid ${mobileNavItems.length === 4 ? 'grid-cols-4' : 'grid-cols-5'}`}>
           {mobileNavItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;

@@ -38,7 +38,7 @@ Designed for non-technical committee members and treasurers, with instant **Engl
 
 ---
 
-## Project Structure
+## Project Structure : 
 
 ```text
 E-Socetiy/
